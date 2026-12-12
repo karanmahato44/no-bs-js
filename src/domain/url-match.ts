@@ -1,3 +1,4 @@
+import { expandKnownMovedHost } from "./match-aliases";
 import type { ParsedUserScriptMeta } from "./types";
 
 export type UrlMatchState = "active" | "excluded" | "none";
@@ -28,20 +29,19 @@ export const scriptTargetsUrl = (meta: ParsedUserScriptMeta, url: string): boole
   meta.matches.some((pattern) => matchChromePatternWithAliases(pattern, url)) ||
   meta.includeGlobs.some((glob) => matchGlob(glob, url));
 
-export const expandMatchPatterns = (patterns: readonly string[]): string[] => {
-  const expanded: string[] = [];
-
-  for (const pattern of patterns) {
-    expanded.push(pattern);
-    expanded.push(...expandKnownMovedHost(pattern));
-  }
-
-  return expanded;
-};
+export { expandMatchPatterns } from "./match-aliases";
 
 export const matchChromePattern = (pattern: string, url: string): boolean => {
   if (pattern === "<all_urls>") {
     return allUrlsRegex.test(url);
+  }
+
+  // Literal HTTP(S) origins with an unrestricted path need only a prefix test.
+  if (/^https?:\/\/[^/*?]+\/\*$/.test(pattern)) {
+    return (
+      url.startsWith(pattern.slice(0, -1)) &&
+      !/[\r\n\u2028\u2029]/.test(url.slice(pattern.length - 1))
+    );
   }
 
   const regex = compileChromePattern(pattern);
@@ -86,33 +86,6 @@ const compileChromePattern = (pattern: string): RegExp | null => {
   );
   chromePatternRegexes.set(pattern, regex);
   return regex;
-};
-
-const expandKnownMovedHost = (pattern: string): string[] => {
-  const separatorIndex = pattern.indexOf("://");
-  if (separatorIndex === -1) {
-    return [];
-  }
-
-  const scheme = pattern.slice(0, separatorIndex);
-  const rest = pattern.slice(separatorIndex + 3);
-  const slashIndex = rest.indexOf("/");
-  if (slashIndex === -1) {
-    return [];
-  }
-
-  const host = rest.slice(0, slashIndex);
-  const path = rest.slice(slashIndex);
-
-  if (host === "nepalstock.com.np") {
-    return [`${scheme}://nepalstock.com${path}`];
-  }
-
-  if (host === "www.nepalstock.com.np") {
-    return [`${scheme}://www.nepalstock.com${path}`, `${scheme}://nepalstock.com${path}`];
-  }
-
-  return [];
 };
 
 const matchChromePatternWithAliases = (pattern: string, url: string): boolean => {

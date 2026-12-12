@@ -73,9 +73,9 @@ describe("registration I/O", () => {
 
   it("does not load disabled script sources during reconciliation", async () => {
     const get = vi.fn(async (keys: string | string[]) => {
-      if (keys === "settings") return { settings: { enabled: true } };
-      if (keys === "scriptIndex")
+      if (keys.includes("scriptIndex"))
         return {
+          settings: { enabled: true },
           scriptIndex: [
             { id: record.id, name: "x", status: "enabled", position: 0 },
             { id: "disabled", name: "off", status: "disabled", position: 1 },
@@ -94,9 +94,27 @@ describe("registration I/O", () => {
     });
 
     await reconcileRegistrations();
-    expect(get).toHaveBeenCalledTimes(3);
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(get).toHaveBeenCalledWith(["scriptIndex", "settings"]);
     expect(get).toHaveBeenLastCalledWith([`script:${record.id}`]);
     expect(register).toHaveBeenCalledWith([toRegisteredUserScript(record)]);
+  });
+
+  it("removes all registrations without transferring their sources when disabled", async () => {
+    const get = vi.fn().mockResolvedValue({ settings: { enabled: false } });
+    const unregister = vi.fn().mockResolvedValue(undefined);
+    const getScripts = vi.fn();
+    vi.stubGlobal("chrome", {
+      runtime: {},
+      storage: { local: { get } },
+      userScripts: { unregister, getScripts },
+    });
+    await expect(reconcileRegistrations()).resolves.toBeNull();
+    await expect(reconcileRegistrations(false)).resolves.toBeNull();
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(getScripts).not.toHaveBeenCalled();
+    expect(unregister).toHaveBeenCalledTimes(2);
+    expect(unregister).toHaveBeenCalledWith();
   });
 });
 

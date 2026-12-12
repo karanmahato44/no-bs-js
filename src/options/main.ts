@@ -2,8 +2,7 @@ import "./style.css";
 
 import { describeError } from "../domain/error-message";
 import type { ScriptId, ScriptIndexItem, UserScriptRecord } from "../domain/types";
-import { updateScriptSource } from "../services/edit-script";
-import { createImportedUserScript } from "../services/import-script";
+import type { ImportInput } from "../services/import-script";
 import { setScriptEnabled, withScriptMutation } from "../services/script-actions";
 import {
   syncScriptRegistration,
@@ -12,14 +11,12 @@ import {
 } from "../services/registration";
 import {
   deleteScript,
-  getExtensionEnabled,
   getScript,
   getScripts,
   listScriptIndex,
   onPendingOptionsScriptId,
   onScriptsChanged,
   saveScript,
-  saveScripts,
   takePendingOptionsScriptId,
 } from "../services/storage";
 import type { ZipTextEntry } from "../services/export-zip";
@@ -49,26 +46,14 @@ const elements = {
 let selectedId: ScriptId | null = null;
 let selectedRecord: UserScriptRecord | null = null;
 let copyResetTimer: number | null = null;
-let scriptIndex: readonly ScriptIndexItem[] = [];
 let selectionRevision = 0;
 const scriptRows = new Map<
   ScriptId,
-  { row: HTMLElement; title: HTMLButtonElement; toggle: HTMLInputElement; pending: boolean }
+  { row: HTMLElement; title: HTMLButtonElement; toggle: HTMLInputElement; item: ScriptIndexItem }
 >();
 const scriptSearchParam = "script";
 
-type ImportInput = {
-  label: string;
-  source: string;
-};
-
 type ImportReadResult = { input: ImportInput; error: null } | { input: null; error: string };
-
-type ImportCreateResult = {
-  input: ImportInput;
-  record: UserScriptRecord | null;
-  error: string | null;
-};
 
 const boot = async (): Promise<void> => {
   if (!userScriptsAvailable()) {
@@ -110,6 +95,18 @@ const boot = async (): Promise<void> => {
   elements.deleteButton.addEventListener("click", () => {
     void runAction(handleDelete);
   });
+  elements.scripts.addEventListener("click", (event) => {
+    if (event.target instanceof HTMLButtonElement) {
+      const id = event.target.value as ScriptId;
+      void runAction(() => loadScriptSelection(id, true));
+    }
+  });
+  elements.scripts.addEventListener("change", (event) => {
+    if (event.target instanceof HTMLInputElement) {
+      const toggle = event.target;
+      void runAction(() => handleToggle(toggle));
+    }
+  });
   window.addEventListener("popstate", () => {
     void runAction(restoreSelectedScriptFromUrl);
   });
@@ -133,7 +130,7 @@ const boot = async (): Promise<void> => {
     const sourceChanged = record?.source !== selectedRecord?.source;
     selectedRecord = record;
     if (record === null) {
-      selectedId = null;
+      setSelectedId(null);
       syncSelectedScriptUrl(null);
       renderEmpty();
     } else if (sourceChanged && elements.scriptEditor.hidden && elements.pastePanel.hidden) {
@@ -216,78 +213,22 @@ const importSources = async (
   inputs: readonly ImportInput[],
   options: { clearPaste: boolean; initialErrors?: readonly string[] },
 ): Promise<void> => {
-  const errors = [...(options.initialErrors ?? [])];
-  const prefixErrors = inputs.length > 1 || errors.length > 0;
-  const basePosition = inputs.length === 0 ? 0 : (await listScriptIndex()).length;
-  const created = inputs.map((input, offset) =>
-    createImportRecord(input, basePosition + offset, prefixErrors),
-  );
-  const imports: Array<{ input: ImportInput; record: UserScriptRecord }> = [];
-
-  for (const item of created) {
-    if (item.error !== null) {
-      errors.push(item.error);
-    }
-    if (item.record !== null) {
-      imports.push({ input: item.input, record: item.record });
-    }
-  }
-
-  const records = imports.map((item) => item.record);
-  await saveScripts(records);
-  const extensionEnabled = records.length === 0 ? true : await getExtensionEnabled();
-  const registrations = await Promise.allSettled(
-    records.map((record) => syncScriptRegistration(record, { extensionEnabled })),
-  );
-  for (const [index, result] of registrations.entries()) {
-    const item = imports[index];
-    const message =
-      result.status === "rejected" ? describeError(result.reason) : result.value?.message;
-    if (message !== undefined && item !== undefined) {
-      errors.push(formatImportError(item.input.label, message, true));
-    }
-  }
-
-  const lastRecord = records.at(-1) ?? null;
+  const { importUserScripts } = await import("../services/import-script");
+  const { lastRecord, errors } = await importUserScripts(inputs, options.initialErrors);
   if (lastRecord !== null) {
-    selectedId = lastRecord.id;
+    selectionRevision += 1;
+    setSelectedId(lastRecord.id);
     selectedRecord = lastRecord;
     syncSelectedScriptUrl(lastRecord.id);
     if (options.clearPaste) {
       elements.pasteSource.value = "";
     }
-    renderList();
     renderDetail(lastRecord);
   }
 
   if (errors.length > 0) {
     showError(errors.join("\n"));
   }
-};
-
-const createImportRecord = (
-  input: ImportInput,
-  position: number,
-  prefixErrors: boolean,
-): ImportCreateResult => {
-  const result = createImportedUserScript(input.source, position);
-  if (!result.ok) {
-    return {
-      input,
-      record: null,
-      error: formatImportError(input.label, result.error.message, prefixErrors),
-    };
-  }
-
-  return { input, record: result.value, error: null };
-};
-
-const formatImportError = (label: string, message: string, prefix: boolean): string => {
-  if (!prefix && label === "paste") {
-    return message;
-  }
-
-  return `${label}: ${message}`;
 };
 
 const handleCopy = async (): Promise<void> => {
@@ -373,7 +314,10 @@ const handleSaveEdit = async (): Promise<void> => {
   const id = selectedRecord.id;
   const source = elements.scriptEditor.value;
   await withScriptMutation(async () => {
-    const current = await getScript(id);
+    const [current, { updateScriptSource }] = await Promise.all([
+      getScript(id),
+      import("../services/edit-script"),
+    ]);
     if (current === null) {
       throw new Error("script not found");
     }
@@ -436,84 +380,85 @@ const handleDelete = async (): Promise<void> => {
   });
 };
 
-const renderList = (index: readonly ScriptIndexItem[] = scriptIndex): void => {
-  scriptIndex = index;
-  const ids = new Set<ScriptId>();
-  for (const [position, item] of index.entries()) {
-    ids.add(item.id);
+const setSelectedId = (id: ScriptId | null): void => {
+  if (selectedId === id) {
+    return;
+  }
+  const previous = selectedId === null ? undefined : scriptRows.get(selectedId);
+  const next = id === null ? undefined : scriptRows.get(id);
+  if (previous !== undefined) previous.row.dataset["selected"] = "false";
+  if (next !== undefined) next.row.dataset["selected"] = "true";
+  selectedId = id;
+};
+
+const renderList = (index: readonly ScriptIndexItem[]): void => {
+  let current = elements.scripts.firstElementChild;
+  for (const item of index) {
     let entry = scriptRows.get(item.id);
     if (entry === undefined) {
-      entry = createScriptButton(item.id);
+      entry = createScriptButton(item);
       scriptRows.set(item.id, entry);
     }
-    entry.row.dataset["selected"] = item.id === selectedId ? "true" : "false";
-    if (entry.title.textContent !== item.name) {
+    if (entry.item.name !== item.name) {
       entry.title.textContent = item.name;
       entry.toggle.setAttribute("aria-label", `enable ${item.name}`);
     }
-    if (!entry.pending) {
+    if (entry.item.status !== item.status && !entry.toggle.disabled) {
       entry.toggle.checked = item.status === "enabled";
     }
-    const current = elements.scripts.children[position] ?? null;
+    entry.item = item;
     if (current !== entry.row) {
       elements.scripts.insertBefore(entry.row, current);
+    } else {
+      current = current.nextElementSibling;
     }
   }
-  for (const [id, entry] of scriptRows) {
-    if (!ids.has(id)) {
-      entry.row.remove();
-      scriptRows.delete(id);
-    }
+  while (current !== null) {
+    const removed = current;
+    current = removed.nextElementSibling;
+    scriptRows.delete((removed.firstElementChild as HTMLButtonElement).value as ScriptId);
+    removed.remove();
   }
 };
 
-const createScriptButton = (id: ScriptId) => {
+const createScriptButton = (item: ScriptIndexItem) => {
   const row = document.createElement("div");
   row.className = "script-row";
+  row.dataset["selected"] = item.id === selectedId ? "true" : "false";
 
   const title = document.createElement("button");
   title.className = "script-select";
   title.type = "button";
-  title.addEventListener("click", () => {
-    void runAction(() => selectScript(id));
-  });
+  title.value = item.id;
+  title.textContent = item.name;
 
   const toggle = document.createElement("input");
   toggle.type = "checkbox";
-  const entry = { row, title, toggle, pending: false };
-  toggle.addEventListener("change", () => {
-    const enabled = toggle.checked;
-    entry.pending = true;
-    toggle.disabled = true;
-    void runAction(async () => {
-      try {
-        await setScriptEnabled(id, enabled);
-      } catch (error) {
-        toggle.checked = (await getScript(id))?.status === "enabled";
-        throw error;
-      } finally {
-        entry.pending = false;
-        toggle.disabled = false;
-        renderList();
-      }
-    });
-  });
+  toggle.value = item.id;
+  toggle.checked = item.status === "enabled";
+  toggle.setAttribute("aria-label", `enable ${item.name}`);
 
   row.append(title, toggle);
-  return entry;
+  return { row, title, toggle, item };
 };
 
-const selectScript = async (id: ScriptId): Promise<void> => {
-  await loadScriptSelection(id, true);
+const handleToggle = async (toggle: HTMLInputElement): Promise<void> => {
+  const id = toggle.value as ScriptId;
+  toggle.disabled = true;
+  try {
+    await setScriptEnabled(id, toggle.checked);
+  } finally {
+    toggle.checked = scriptRows.get(id)?.item.status === "enabled";
+    toggle.disabled = false;
+  }
 };
 
 const restoreSelectedScriptFromUrl = async (): Promise<void> => {
   const id = selectedScriptIdFromUrl();
   if (id === null) {
-    selectedId = null;
+    setSelectedId(null);
     selectedRecord = null;
     selectionRevision += 1;
-    renderList();
     renderEmpty();
     return;
   }
@@ -533,10 +478,9 @@ const restorePendingSelectedScript = async (): Promise<boolean> => {
 
 const loadScriptSelection = async (id: ScriptId, syncUrl: boolean): Promise<void> => {
   const revision = ++selectionRevision;
-  selectedId = id;
+  setSelectedId(id);
   selectedRecord = null;
   renderEmpty();
-  renderList();
   if (syncUrl) {
     syncSelectedScriptUrl(id);
   }
@@ -545,18 +489,15 @@ const loadScriptSelection = async (id: ScriptId, syncUrl: boolean): Promise<void
     return;
   }
   if (record === null) {
-    selectedId = null;
+    setSelectedId(null);
     selectedRecord = null;
     syncSelectedScriptUrl(null);
-    renderList();
     renderEmpty();
     showError("script not found");
     return;
   }
 
-  selectedId = id;
   selectedRecord = record;
-  renderList();
   renderDetail(record);
 };
 

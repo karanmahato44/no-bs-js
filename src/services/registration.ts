@@ -1,6 +1,6 @@
-import { expandMatchPatterns } from "../domain/url-match";
+import { expandMatchPatterns } from "../domain/match-aliases";
 import type { UserScriptRecord } from "../domain/types";
-import { getExtensionEnabled, getScripts, listScriptIndex } from "./storage";
+import { getExtensionEnabled, getScripts, getScriptState, listScriptIndex } from "./storage";
 
 export type RegistrationError = {
   kind: "user_scripts_unavailable" | "chrome_runtime_error";
@@ -26,12 +26,10 @@ export const syncScriptRegistration = async (
     };
   }
 
-  if (record.status === "disabled") {
-    await chrome.userScripts.unregister({ ids: [record.id] });
-    return runtimeError();
-  }
-
-  if (!(options.extensionEnabled ?? (await getExtensionEnabled()))) {
+  if (
+    record.status === "disabled" ||
+    !(options.extensionEnabled ?? (await getExtensionEnabled()))
+  ) {
     await chrome.userScripts.unregister({ ids: [record.id] });
     return runtimeError();
   }
@@ -75,24 +73,26 @@ export const unregisterScript = async (id: string): Promise<RegistrationError | 
   return runtimeError();
 };
 
-export const reconcileRegistrations = async (): Promise<RegistrationError | null> => {
+export const reconcileRegistrations = async (
+  enabled?: boolean,
+): Promise<RegistrationError | null> => {
   if (!userScriptsAvailable()) {
     return null;
   }
 
-  const [extensionEnabled, index, existing] = await Promise.all([
-    getExtensionEnabled(),
-    listScriptIndex(),
-    chrome.userScripts.getScripts(),
-  ]);
-  const records = extensionEnabled
-    ? (
-        await getScripts(index.filter((item) => item.status === "enabled").map((item) => item.id))
-      ).filter(
-        (record): record is UserScriptRecord => record !== null && record.status === "enabled",
-      )
-    : [];
-  const desired = records.map(toRegisteredUserScript);
+  const state = enabled === undefined ? await getScriptState() : undefined;
+  if (!(enabled ?? state?.enabled)) {
+    await chrome.userScripts.unregister();
+    return runtimeError();
+  }
+
+  const index = state?.index ?? (await listScriptIndex());
+  const ids = index.filter((item) => item.status === "enabled").map((item) => item.id);
+  const [records, existing] = await Promise.all([getScripts(ids), chrome.userScripts.getScripts()]);
+  const desired: chrome.userScripts.RegisteredUserScript[] = [];
+  for (const record of records) {
+    if (record?.status === "enabled") desired.push(toRegisteredUserScript(record));
+  }
 
   await applyRegistrationPlan(createRegistrationPlan(existing, desired));
 
@@ -109,7 +109,8 @@ export const createRegistrationPlan = (
   existing: readonly chrome.userScripts.RegisteredUserScript[],
   desired: readonly chrome.userScripts.RegisteredUserScript[],
 ): RegistrationPlan => {
-  const desiredById = new Map(desired.map((script) => [script.id, script]));
+  const desiredById = new Map<string, chrome.userScripts.RegisteredUserScript>();
+  for (const script of desired) desiredById.set(script.id, script);
   const unregisterIds: string[] = [];
   const updates: chrome.userScripts.RegisteredUserScript[] = [];
 

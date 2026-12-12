@@ -16,6 +16,16 @@ describe("matchChromePattern", () => {
   it("matches all urls", () => {
     expect(matchChromePattern("*://*/*", "https://example.com/x")).toBe(true);
   });
+
+  it("preserves origin boundaries, literal characters and wildcard semantics", () => {
+    const pattern = "https://example.test:8443/*";
+    expect(matchChromePattern(pattern, "https://example.test:8443/")).toBe(true);
+    expect(matchChromePattern(pattern, "https://example.test:8443/a?b#c")).toBe(true);
+    expect(matchChromePattern(pattern, "https://example.test:8443/line\nwrap")).toBe(false);
+    expect(matchChromePattern(pattern, "https://exampleXtest:8443/")).toBe(false);
+    expect(matchChromePattern("https://example.test/*", "https://example.test.org/")).toBe(false);
+    expect(matchChromePattern("https://example.test/a?/*", "https://example.test/ab/x")).toBe(true);
+  });
 });
 
 describe("scriptMatchesUrl", () => {
@@ -40,5 +50,19 @@ describe("expandMatchPatterns", () => {
     expect(expandMatchPatterns(["https://nepalstock.com.np/*"])).toContain(
       "https://nepalstock.com/*",
     );
+  });
+
+  it("keeps path, scheme and order for moved hosts only", () => {
+    expect(
+      expandMatchPatterns([
+        "*://www.nepalstock.com.np/a/*",
+        "https://other.test/nepalstock.com.np/",
+      ]),
+    ).toEqual([
+      "*://www.nepalstock.com.np/a/*",
+      "*://www.nepalstock.com/a/*",
+      "*://nepalstock.com/a/*",
+      "https://other.test/nepalstock.com.np/",
+    ]);
   });
 });

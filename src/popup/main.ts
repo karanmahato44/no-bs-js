@@ -4,12 +4,10 @@ import { describeError } from "../domain/error-message";
 import { scriptMatchesUrl } from "../domain/url-match";
 import type { ScriptId, ScriptIndexItem } from "../domain/types";
 import { reconcileRegistrations } from "../services/registration";
+import { loadPopupState } from "../services/popup-state";
 import { setScriptEnabled, withScriptMutation } from "../services/script-actions";
 import {
   getExtensionEnabled,
-  getScript,
-  getScripts,
-  listScriptIndex,
   onScriptsChanged,
   setExtensionEnabled,
   setPendingOptionsScriptId,
@@ -28,6 +26,7 @@ type ScriptRow = {
   edit: HTMLButtonElement;
   toggle: HTMLInputElement;
   pending: boolean;
+  enabled: boolean;
 };
 
 const rows = new Map<ScriptId, ScriptRow>();
@@ -67,23 +66,27 @@ const boot = async (): Promise<void> => {
         matchingIds.delete(id);
       }
     }
-    renderScripts();
+    if (changes.index !== undefined || changes.records.size > 0) {
+      renderScripts();
+    } else {
+      syncToggleAvailability();
+    }
   });
 
-  tabUrl = await getActiveTabUrl();
+  const activeUrl = getActiveTabUrl();
   // Retry only if a storage event overtook the initial snapshot.
   for (;;) {
     const version = revision;
-    const [enabled, index] = await Promise.all([getExtensionEnabled(), listScriptIndex()]);
-    const records = tabUrl === null ? [] : await getScripts(index.map((item) => item.id));
+    const { enabled, index, targets, url } = await loadPopupState(activeUrl);
     if (version !== revision) {
       continue;
     }
+    tabUrl = url;
     elements.globalToggle.checked = enabled;
     scriptIndex = index;
-    for (const record of records) {
-      if (record !== null && tabUrl !== null && scriptMatchesUrl(record.meta, tabUrl)) {
-        matchingIds.add(record.id);
+    for (const target of targets) {
+      if (tabUrl !== null && scriptMatchesUrl(target.meta, tabUrl)) {
+        matchingIds.add(target.id);
       }
     }
     ready = true;
@@ -99,18 +102,24 @@ const handleGlobalToggle = async (): Promise<void> => {
   try {
     await withScriptMutation(async () => {
       await setExtensionEnabled(enabled);
-      const error = await reconcileRegistrations();
+      const error = await reconcileRegistrations(enabled);
       if (error !== null) {
         throw new Error(error.message);
       }
     });
   } catch (error) {
     elements.globalToggle.checked = await getExtensionEnabled();
-    renderScripts();
     throw error;
   } finally {
     elements.globalToggle.disabled = false;
-    renderScripts();
+    syncToggleAvailability();
+  }
+};
+
+const syncToggleAvailability = (): void => {
+  const disabled = !elements.globalToggle.checked;
+  for (const row of rows.values()) {
+    if (!row.pending && row.toggle.disabled !== disabled) row.toggle.disabled = disabled;
   }
 };
 
@@ -132,10 +141,12 @@ const renderScripts = (): void => {
       row.edit.title = `edit ${item.name}`;
       row.toggle.setAttribute("aria-label", `enable ${item.name}`);
     }
-    if (!row.pending) {
-      row.toggle.checked = item.status === "enabled";
+    row.enabled = item.status === "enabled";
+    if (!row.pending && row.toggle.checked !== row.enabled) {
+      row.toggle.checked = row.enabled;
     }
-    row.toggle.disabled = row.pending || !elements.globalToggle.checked;
+    const disabled = row.pending || !elements.globalToggle.checked;
+    if (row.toggle.disabled !== disabled) row.toggle.disabled = disabled;
     const current = elements.scripts.children[position] ?? null;
     if (current !== row.element) {
       elements.scripts.insertBefore(row.element, current);
@@ -168,7 +179,7 @@ const createScriptRow = (id: ScriptId): ScriptRow => {
 
   const toggle = document.createElement("input");
   toggle.type = "checkbox";
-  const row = { element, name, edit, toggle, pending: false };
+  const row = { element, name, edit, toggle, pending: false, enabled: false };
   toggle.addEventListener("change", () => {
     const enabled = toggle.checked;
     row.pending = true;
@@ -176,12 +187,10 @@ const createScriptRow = (id: ScriptId): ScriptRow => {
     void runAction(async () => {
       try {
         await setScriptEnabled(id, enabled);
-      } catch (error) {
-        toggle.checked = (await getScript(id))?.status === "enabled";
-        throw error;
       } finally {
         row.pending = false;
-        renderScripts();
+        toggle.checked = row.enabled;
+        toggle.disabled = !elements.globalToggle.checked;
       }
     });
   });

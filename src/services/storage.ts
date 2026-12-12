@@ -1,9 +1,16 @@
-import type { ScriptId, ScriptIndexItem, ScriptStatus, UserScriptRecord } from "../domain/types";
+import type {
+  ParsedUserScriptMeta,
+  ScriptId,
+  ScriptIndexItem,
+  ScriptStatus,
+  UserScriptRecord,
+} from "../domain/types";
 
 const indexKey = "scriptIndex";
 const siteDisabledKey = "siteDisabledHosts";
 const siteEnabledKey = "siteEnabledHosts";
 const pendingOptionsScriptKey = "pendingOptionsScriptId";
+export const targetsKey = "scriptTargets";
 const settingsKey = "settings";
 const scriptKey = (id: ScriptId): string => `script:${id}`;
 
@@ -26,9 +33,9 @@ export const onScriptsChanged = (handler: (changes: ScriptStorageChanges) => voi
     if (changes[settingsKey] !== undefined) {
       update.enabled = decodeExtensionEnabled(changes[settingsKey].newValue);
     }
-    for (const [key, change] of Object.entries(changes)) {
+    for (const key in changes) {
       if (key.startsWith("script:")) {
-        update.records.set(key.slice(7) as ScriptId, decodeScriptRecord(change.newValue));
+        update.records.set(key.slice(7) as ScriptId, decodeScriptRecord(changes[key]?.newValue));
       }
     }
     if (update.index !== undefined || update.enabled !== undefined || update.records.size > 0) {
@@ -43,9 +50,18 @@ export const listScriptIndex = async (): Promise<ScriptIndexItem[]> => {
   return decodeScriptIndex(value);
 };
 
+export const getScriptState = async () => {
+  const result = await chrome.storage.local.get([indexKey, settingsKey]);
+  return {
+    index: decodeScriptIndex(result[indexKey]),
+    enabled: decodeExtensionEnabled(result[settingsKey]),
+  };
+};
+
 export const getScript = async (id: ScriptId): Promise<UserScriptRecord | null> => {
-  const result = await chrome.storage.local.get(scriptKey(id));
-  return decodeScriptRecord(result[scriptKey(id)]);
+  const key = scriptKey(id);
+  const result = await chrome.storage.local.get(key);
+  return decodeScriptRecord(result[key]);
 };
 
 export const getScripts = async (
@@ -55,20 +71,27 @@ export const getScripts = async (
     return [];
   }
 
-  const result = await chrome.storage.local.get(ids.map(scriptKey));
-  return ids.map((id) => decodeScriptRecord(result[scriptKey(id)]));
+  const keys = ids.map(scriptKey);
+  const result = await chrome.storage.local.get(keys);
+  return keys.map((key) => decodeScriptRecord(result[key]));
 };
 
 export const saveScript = async (record: UserScriptRecord): Promise<void> => {
   await saveScripts([record]);
 };
 
-export const saveScripts = async (records: readonly UserScriptRecord[]): Promise<void> => {
+export const saveScripts = async (
+  records: readonly UserScriptRecord[],
+  currentIndex?: readonly ScriptIndexItem[],
+): Promise<void> => {
   if (records.length === 0) {
     return;
   }
 
-  const index = await listScriptIndex();
+  const [index] = await Promise.all([
+    currentIndex ?? listScriptIndex(),
+    chrome.storage.session.remove(targetsKey),
+  ]);
   const ids = new Set<ScriptId>();
   for (const record of records) {
     ids.add(record.id);
@@ -88,27 +111,27 @@ export const saveScripts = async (records: readonly UserScriptRecord[]): Promise
 };
 
 export const deleteScript = async (id: ScriptId): Promise<void> => {
-  const index = await listScriptIndex();
+  const [index] = await Promise.all([listScriptIndex(), chrome.storage.session.remove(targetsKey)]);
   await chrome.storage.local.remove(scriptKey(id));
   await chrome.storage.local.set({
     [indexKey]: index.filter((item) => item.id !== id),
   });
 };
 
-export const updateScriptStatus = async (
-  id: ScriptId,
-  status: ScriptStatus,
-): Promise<UserScriptRecord | null> => {
-  const result = await chrome.storage.local.get([scriptKey(id), indexKey]);
-  const record = decodeScriptRecord(result[scriptKey(id)]);
+export const updateScriptStatus = async (id: ScriptId, status: ScriptStatus) => {
+  const key = scriptKey(id);
+  const keys = status === "enabled" ? [key, indexKey, settingsKey] : [key, indexKey];
+  const result = await chrome.storage.local.get(keys);
+  const record = decodeScriptRecord(result[key]);
   if (record === null) {
     return null;
   }
 
   const index = decodeScriptIndex(result[indexKey]);
+  const extensionEnabled = decodeExtensionEnabled(result[settingsKey]);
   const item = index.find((entry) => entry.id === id);
   if (record.status === status && item?.status === status) {
-    return record;
+    return { record, extensionEnabled };
   }
 
   const updated: UserScriptRecord = { ...record, status };
@@ -119,10 +142,10 @@ export const updateScriptStatus = async (
     item.status = status;
   }
   await chrome.storage.local.set({
-    [scriptKey(id)]: updated,
+    [key]: updated,
     [indexKey]: index,
   });
-  return updated;
+  return { record: updated, extensionEnabled };
 };
 
 export const getExtensionEnabled = async (): Promise<boolean> => {
@@ -204,15 +227,17 @@ const decodeScriptIndex = (value: unknown): ScriptIndexItem[] => {
     return [];
   }
 
-  return value
-    .filter(isScriptIndexItem)
-    .map((item) => ({
-      id: item.id,
-      name: item.name,
-      status: item.status,
-      position: item.position,
-    }))
-    .sort((left, right) => left.position - right.position);
+  const index: ScriptIndexItem[] = [];
+  let sorted = true;
+  let previous = -Infinity;
+  for (const item of value) {
+    if (isScriptIndexItem(item)) {
+      if (item.position < previous) sorted = false;
+      previous = item.position;
+      index.push({ id: item.id, name: item.name, status: item.status, position: item.position });
+    }
+  }
+  return sorted ? index : index.sort((left, right) => left.position - right.position);
 };
 
 const decodeScriptRecord = (value: unknown): UserScriptRecord | null => {
@@ -255,24 +280,21 @@ const isScriptIndexItem = (value: unknown): value is ScriptIndexItem => {
 const isStringArray = (value: unknown): value is string[] =>
   Array.isArray(value) && value.every((item) => typeof item === "string");
 
-const isScriptRecord = (value: unknown): value is UserScriptRecord => {
-  if (!isObject(value) || !isObject(value["meta"])) {
-    return false;
-  }
+const isScriptRecord = (value: unknown): value is UserScriptRecord =>
+  isObject(value) &&
+  typeof value["id"] === "string" &&
+  typeof value["source"] === "string" &&
+  (value["status"] === "enabled" || value["status"] === "disabled") &&
+  typeof value["position"] === "number" &&
+  isScriptMeta(value["meta"]);
 
-  const meta = value["meta"];
-  return (
-    typeof value["id"] === "string" &&
-    typeof value["source"] === "string" &&
-    (value["status"] === "enabled" || value["status"] === "disabled") &&
-    typeof value["position"] === "number" &&
-    typeof meta["name"] === "string" &&
-    isStringArray(meta["matches"]) &&
-    isStringArray(meta["excludeMatches"]) &&
-    isStringArray(meta["includeGlobs"]) &&
-    isStringArray(meta["excludeGlobs"]) &&
-    (meta["runAt"] === "document_start" ||
-      meta["runAt"] === "document_end" ||
-      meta["runAt"] === "document_idle")
-  );
-};
+export const isScriptMeta = (meta: unknown): meta is ParsedUserScriptMeta =>
+  isObject(meta) &&
+  typeof meta["name"] === "string" &&
+  isStringArray(meta["matches"]) &&
+  isStringArray(meta["excludeMatches"]) &&
+  isStringArray(meta["includeGlobs"]) &&
+  isStringArray(meta["excludeGlobs"]) &&
+  (meta["runAt"] === "document_start" ||
+    meta["runAt"] === "document_end" ||
+    meta["runAt"] === "document_idle");

@@ -79,6 +79,7 @@ const setup = (records = [record("one")], extra: Record<string, unknown> = {}) =
     userScripts,
     storage: {
       local: { get, set, remove },
+      session: { remove: vi.fn().mockResolvedValue(undefined) },
       onChanged: {
         addListener: (listener: (typeof listeners)[number]) => listeners.push(listener),
       },
@@ -109,6 +110,8 @@ describe("shared script toggles", () => {
     expect(options.mock.calls[0]?.[0]).toEqual(update);
 
     await setScriptEnabled("one" as ScriptId, true);
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(get).toHaveBeenLastCalledWith(["script:one", "scriptIndex", "settings"]);
     expect(registrations.has("one")).toBe(true);
     expect(popup.mock.calls[1]?.[0]).toEqual(options.mock.calls[1]?.[0]);
     expect((await getScript("one" as ScriptId))?.status).toBe("enabled");

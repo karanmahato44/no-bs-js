@@ -4,6 +4,8 @@ import { defineConfig } from "vite";
 export default defineConfig({
   build: {
     emptyOutDir: true,
+    target: "chrome120",
+    modulePreload: { polyfill: false },
     rollupOptions: {
       input: {
         background: resolve(import.meta.dirname, "src/background.ts"),
